@@ -1,0 +1,199 @@
+name: Local event one-off signed test package
+on:
+  push:
+    branches: [codex/aone90742388-DWSH-8741-local-event-test-sign-20261223]
+permissions:
+  contents: read
+env:
+  TEST_VERSION: v1.0.74-beta.local-event.20261223.2
+  TEST_SOURCE: 9d0375bd2409b6b9d9dc0c8d7a6a4022137a1a55
+jobs:
+  build:
+    name: Build exact PR revision (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            clang_arch: arm64
+          - arch: amd64
+            clang_arch: x86_64
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: wxianfeng/dingtalk-workspace-cli
+          ref: 9d0375bd2409b6b9d9dc0c8d7a6a4022137a1a55
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build without signing credentials
+        env:
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '1'
+          CC: clang -arch ${{ matrix.clang_arch }}
+          CXX: clang++ -arch ${{ matrix.clang_arch }}
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TEST_SOURCE"
+          mkdir -p "$RUNNER_TEMP/test-package"
+          go build -buildmode=pie -trimpath \
+            -ldflags="-s -w -X github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/app.version=$TEST_VERSION -X github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/app.gitCommit=$TEST_SOURCE" \
+            -o "$RUNNER_TEMP/test-package/dws" ./cmd
+          file "$RUNNER_TEMP/test-package/dws"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-local-event-${{ matrix.arch }}
+          path: ${{ runner.temp }}/test-package/dws
+          if-no-files-found: error
+          retention-days: 1
+  sign:
+    name: Sign test executables with official Developer ID
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6a854d44c12d58ded317c30c95e777fb0f13406c
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install trusted release signing and runtime tooling
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/rcodesign.tar.gz" \
+            'https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz'
+          printf '%s  %s\n' dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002 \
+            "$RUNNER_TEMP/rcodesign.tar.gz" | sha256sum --check --strict -
+          mkdir -p "$RUNNER_TEMP/rcodesign"
+          tar -xzf "$RUNNER_TEMP/rcodesign.tar.gz" -C "$RUNNER_TEMP/rcodesign" --strip-components=1
+          "$RUNNER_TEMP/rcodesign/rcodesign" --version
+          go build -o "$RUNNER_TEMP/runtime-payload" ./scripts/build/runtime-payload
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: unsigned-local-event-*
+          path: ${{ runner.temp }}/unsigned
+      - name: Prepare trusted runtime payload
+        run: |
+          set -euo pipefail
+          for arch in arm64 amd64; do
+            stage="$RUNNER_TEMP/stage-$arch"
+            mkdir -p "$stage"
+            binary="$RUNNER_TEMP/unsigned/unsigned-local-event-$arch/dws"
+            test -f "$binary" && test ! -L "$binary"
+            install -m 0755 "$binary" "$stage/dws"
+            case "$arch" in
+              arm64) file "$stage/dws" | grep -q 'arm64' ;;
+              amd64) file "$stage/dws" | grep -q 'x86_64' ;;
+            esac
+            ./scripts/build/prepare-runtime-payload.sh darwin "$arch" "$stage"
+            cp LICENSE NOTICE "$stage/"
+            cat > "$stage/README.txt" <<'EOF'
+          DWS 本地事件正式环境联调 Beta
+          https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/pull/1798
+          解压进入目录，运行 ./dws version，已有正式登录态可以复用，否则 ./dws auth login。
+          终端一监听并等待 ready：
+          ./dws event consume user_local_event --flatten --filter-json '{"type":"task_completed"}'
+          终端二发送：
+          ./dws event send-local --type task_completed --type-description '本地任务完成' --message '构建成功' --data '{"markdown":"**构建成功**"}'
+          使用同一登录账号，回执 bizId 与接收端 payload.bizid 对应。
+          国内灰度为预发 11 位成员 UID、UID 21050 及企业 AI 事业部组织。
+          每 UID 1 QPS，整包不超过 16 KiB。type、typeDescription、message 必填，data 可选。
+          EOF
+          done
+      - name: Sign runtime and final CLI
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$APPLE_CERTIFICATE_P12_BASE64"
+          test -n "$APPLE_CERTIFICATE_PASSWORD"
+          umask 077
+          secret_dir=$(mktemp -d "$RUNNER_TEMP/apple-signing.XXXXXX")
+          trap 'rm -rf "$secret_dir"' EXIT
+          printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$secret_dir/developer-id.p12"
+          printf '%s' "$APPLE_CERTIFICATE_PASSWORD" > "$secret_dir/password"
+          unset APPLE_CERTIFICATE_P12_BASE64 APPLE_CERTIFICATE_PASSWORD
+          openssl pkcs12 -legacy -in "$secret_dir/developer-id.p12" -passin "file:$secret_dir/password" -noout
+          sign_target() {
+            "$RUNNER_TEMP/rcodesign/rcodesign" sign \
+              --p12-file "$secret_dir/developer-id.p12" \
+              --p12-password-file "$secret_dir/password" \
+              --for-notarization "$1"
+          }
+          mkdir -p "$RUNNER_TEMP/signed"
+          for arch in arm64 amd64; do
+            stage="$RUNNER_TEMP/stage-$arch"
+            runtime="$stage/.dws-runtime/20261216"
+            library="$runtime/x7k2m9p4q1w8.dylib"
+            sign_target "$library"
+            library_sha=$(sha256sum "$library" | awk '{print $1}')
+            jq --arg sha "$library_sha" '.library_sha256 = $sha' "$runtime/manifest.json" > "$runtime/manifest.new"
+            mv "$runtime/manifest.new" "$runtime/manifest.json"
+            "$RUNNER_TEMP/runtime-payload" inject "$stage/dws" "$runtime"
+            sign_target "$stage/dws"
+            tar -czf "$RUNNER_TEMP/signed/dws-$TEST_VERSION-darwin-$arch.tar.gz" -C "$stage" dws LICENSE NOTICE README.txt
+          done
+      - name: Record checksums
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/signed"
+          sha256sum dws-*.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-local-event-test-macos
+          path: ${{ runner.temp }}/signed/
+          if-no-files-found: error
+          retention-days: 1
+  verify:
+    name: Verify Developer ID on macOS
+    needs: sign
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6a854d44c12d58ded317c30c95e777fb0f13406c
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-local-event-test-macos
+          path: ${{ runner.temp }}/signed
+      - name: Check native signatures and startup
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/signed" && shasum -a 256 -c SHA256SUMS)
+          for arch in arm64 amd64; do
+            stage="$RUNNER_TEMP/check-$arch"
+            mkdir -p "$stage"
+            tar -xzf "$RUNNER_TEMP/signed/dws-$TEST_VERSION-darwin-$arch.tar.gz" -C "$stage"
+            codesign --verify --strict --verbose=2 "$stage/dws"
+            details=$(codesign -dvvv "$stage/dws" 2>&1)
+            printf '%s\n' "$details"
+            printf '%s\n' "$details" | grep -q '^Authority=Developer ID Application:'
+            team=$(printf '%s\n' "$details" | sed -n 's/^TeamIdentifier=//p')
+            test -n "$team" && test "$team" != 'not set'
+            library=$(go run ./scripts/build/runtime-payload materialize "$stage/dws" "$stage/cache" darwin "$arch")
+            codesign --verify --strict --verbose=2 "$library"
+            library_team=$(codesign -dvvv "$library" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+            test "$team" = "$library_team"
+            if test "$arch" = arm64 && test "$(uname -m)" = arm64; then
+              "$stage/dws" version
+              "$stage/dws" event send-local --type task_completed --type-description '本地任务完成' --message '构建成功' --dry-run
+            elif test "$arch" = amd64 && arch -x86_64 /usr/bin/true 2>/dev/null; then
+              arch -x86_64 "$stage/dws" version
+              arch -x86_64 "$stage/dws" event send-local --type task_completed --type-description '本地任务完成' --message '构建成功' --dry-run
+            fi
+          done

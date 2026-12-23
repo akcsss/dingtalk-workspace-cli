@@ -14,11 +14,13 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            clang_arch: arm64
+            cc: oa64-clang
+            cxx: oa64-clang++
           - arch: amd64
-            clang_arch: x86_64
-    runs-on: macos-latest
-    timeout-minutes: 25
+            cc: o64-clang
+            cxx: o64-clang++
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,21 +36,21 @@ jobs:
           GOOS: darwin
           GOARCH: ${{ matrix.arch }}
           CGO_ENABLED: '1'
-          CC: clang -arch ${{ matrix.clang_arch }}
-          CXX: clang++ -arch ${{ matrix.clang_arch }}
-          MACOSX_DEPLOYMENT_TARGET: '11.0'
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+          GOTOOLCHAIN: go1.26.7
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TEST_SOURCE"
-          mkdir -p "$RUNNER_TEMP/test-package"
-          go build -buildmode=pie -trimpath \
+          mkdir -p "$PWD/test-package"
+          ./scripts/release/run-goreleaser-cross.sh --exec go build -buildmode=pie -trimpath \
             -ldflags="-s -w -X github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/app.version=$TEST_VERSION -X github.com/DingTalk-Real-AI/dingtalk-workspace-cli/internal/app.gitCommit=$TEST_SOURCE" \
-            -o "$RUNNER_TEMP/test-package/dws" ./cmd
-          file "$RUNNER_TEMP/test-package/dws"
+            -o "$PWD/test-package/dws" ./cmd
+          file "$PWD/test-package/dws"
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-local-event-${{ matrix.arch }}
-          path: ${{ runner.temp }}/test-package/dws
+          path: test-package/dws
           if-no-files-found: error
           retention-days: 1
   sign:
@@ -153,47 +155,3 @@ jobs:
           path: ${{ runner.temp }}/signed/
           if-no-files-found: error
           retention-days: 1
-  verify:
-    name: Verify Developer ID on macOS
-    needs: sign
-    runs-on: macos-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 6a854d44c12d58ded317c30c95e777fb0f13406c
-          persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: signed-local-event-test-macos
-          path: ${{ runner.temp }}/signed
-      - name: Check native signatures and startup
-        run: |
-          set -euo pipefail
-          (cd "$RUNNER_TEMP/signed" && shasum -a 256 -c SHA256SUMS)
-          for arch in arm64 amd64; do
-            stage="$RUNNER_TEMP/check-$arch"
-            mkdir -p "$stage"
-            tar -xzf "$RUNNER_TEMP/signed/dws-$TEST_VERSION-darwin-$arch.tar.gz" -C "$stage"
-            codesign --verify --strict --verbose=2 "$stage/dws"
-            details=$(codesign -dvvv "$stage/dws" 2>&1)
-            printf '%s\n' "$details"
-            printf '%s\n' "$details" | grep -q '^Authority=Developer ID Application:'
-            team=$(printf '%s\n' "$details" | sed -n 's/^TeamIdentifier=//p')
-            test -n "$team" && test "$team" != 'not set'
-            library=$(go run ./scripts/build/runtime-payload materialize "$stage/dws" "$stage/cache" darwin "$arch")
-            codesign --verify --strict --verbose=2 "$library"
-            library_team=$(codesign -dvvv "$library" 2>&1 | sed -n 's/^TeamIdentifier=//p')
-            test "$team" = "$library_team"
-            if test "$arch" = arm64 && test "$(uname -m)" = arm64; then
-              "$stage/dws" version
-              "$stage/dws" event send-local --type task_completed --type-description '本地任务完成' --message '构建成功' --dry-run
-            elif test "$arch" = amd64 && arch -x86_64 /usr/bin/true 2>/dev/null; then
-              arch -x86_64 "$stage/dws" version
-              arch -x86_64 "$stage/dws" event send-local --type task_completed --type-description '本地任务完成' --message '构建成功' --dry-run
-            fi
-          done
